@@ -17,6 +17,7 @@ import "gguf"
 import "gpu"
 import "hf"
 import "tensor"
+import { Mutex } from "sync"
 import arch, { CausalLm } from "./arch"
 import { CacheOptions, Encoding, KvCache } from "nn"
 import { Path } from "path"
@@ -79,6 +80,9 @@ public struct Model {
     stopIds: Vec<uint32>
     /// Around the model's reasoning.
     thinkIds: Option<(uint32, uint32)>
+    /// The KV cache of the last session to end, for the next one: making a
+    /// cache allocates and zeroes every layer's keys and values, about 20 ms.
+    spareCache: Mutex<Option<KvCache>>
 }
 
 /// Opens a model by a short name, an `hf://` link or a path: see `resolve`.
@@ -173,6 +177,7 @@ func openFile(path: &string, opts: &LoadOptions) -> Result<Model> {
         contextLen: opts.contextLen.unwrapOr(defaultContext).min(dims.contextLen),
         cacheEncoding: opts.cacheEncoding,
         lm, tokenizer, device, stopIds, thinkIds,
+        spareCache: Mutex.new(None),
     })
 }
 

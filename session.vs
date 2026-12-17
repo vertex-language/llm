@@ -1,7 +1,9 @@
 package llm
 
 import "gpu"
+import "env"
 import { replace } from "mem"
+import { OnceLock } from "sync"
 import { CacheOptions, KvCache } from "nn"
 import "tensor"
 import { CaptureMemory, Tensor } from "tensor"
@@ -13,6 +15,34 @@ func gpuErr(r: gpu.Result<()>) -> Result<()> {
 /// Tokens read in one step. A long prompt goes in pieces, so that no single
 /// GPU launch runs for long enough to be stopped.
 const prefillStep: uint = 256
+
+/// What `Session.chunk` returns after reading a piece of a prompt.
+@derive(Copy, Clone)
+enum Tail {
+    Nothing
+    /// Scores after every token.
+    Every
+    /// Scores after the last token.
+    Last
+    /// The highest-scoring next token, computed on the GPU.
+    Best
+}
+
+struct ChunkOut {
+    scores: Option<Tensor<float32>>
+    best: Option<Tensor<uint32>>
+    /// The graph that computes them, kept until they are read.
+    graph: Option<gpu.Graph>
+}
+
+/// The longest chunk `Session.chunk` captures; measured on an RTX 3090.
+const promptGraphTokens: uint = 4
+
+static PROMPT_GRAPHS: OnceLock<bool> = OnceLock.new()
+
+func promptGraphs() -> bool {
+    *PROMPT_GRAPHS.getOrInit(func() -> bool { env.get("LLM_NO_PROMPT_GRAPH").isNone() })
+}
 
 /// Captured CUDA Graph for single-token decode: fixed scratch buffers +
 /// 16-byte indirect `[tokenId, pos, kvLen, 0]` state tensor so one captured
@@ -61,7 +91,18 @@ implement<a> Session<a> {
         } else {
             DecodeGraphState.Unsupported
         }
-        Ok(Session { model, cache: KvCache.new(&opts, &model.device)?, ids: Vec.new(), decodeGraph: graphState })
+        var spare = model.spareCache.lock()
+        let reused = spare.take()
+        drop(spare)
+        let cache = match reused {
+            Some(c) => {
+                var c = c
+                c.clear()
+                c
+            }
+            None => KvCache.new(&opts, &model.device)?
+        }
+        Ok(Session { model, cache, ids: Vec.new(), decodeGraph: graphState })
     }
 
     public func model(&self) -> &a Model {
@@ -218,6 +259,56 @@ implement<a> Session<a> {
         }
     }
 
+    /// Reads one chunk of a prompt, and returns what `tail` asks for. On CUDA
+    /// a short chunk runs as one captured graph: launched one at a time, its
+    /// ~300 kernels cost 10-25 µs of GPU time each however small they are,
+    /// which is most of a short prompt. Capturing costs ~4 ms of host time
+    /// (recording ~2.3 ms, instantiating ~1.5 ms), so longer chunks, whose
+    /// kernels take longer than that, run eagerly. `LLM_NO_PROMPT_GRAPH` in
+    /// the environment turns this off.
+    func chunk(&mut self, ids: &[uint32], tail: Tail) -> Result<ChunkOut> {
+        let n = ids.len()
+        let dev = self.model.device.clone()
+        // Made before capture: an upload during it would run before the graph.
+        let last = tensor.on(&dev).fromSlice(&[(n - 1) as uint32], &[1])
+        let pos = self.cache.len()
+        let queue = dev.defaultQueue()
+        let capture = dev.backend() == gpu.Backend.Cuda && n <= promptGraphTokens && promptGraphs() && queue.beginCapture().isOk()
+        let out = self.chunkEager(ids, tail, &last)
+        if !capture {
+            return Ok(out)
+        }
+        match queue.endCapture() {
+            Ok(graph) => {
+                gpuErr(graph.launch())?
+                Ok(ChunkOut { graph: Some(graph), ..out })
+            }
+            Err(_) => {
+                // Nothing ran: read the chunk again, one kernel at a time.
+                drop(out)
+                self.cache.truncate(pos)
+                Ok(self.chunkEager(ids, tail, &last))
+            }
+        }
+    }
+
+    func chunkEager(&mut self, ids: &[uint32], tail: Tail, last: &Tensor<uint32>) -> ChunkOut {
+        let hidden = self.model.lm.forward(ids, &mut self.cache)
+        let lm = &self.model.lm
+        let best = match tail {
+            Tail.Nothing => return ChunkOut { scores: None, best: None, graph: None }
+            Tail.Every => return ChunkOut { scores: Some(lm.scores(&hidden)), best: None, graph: None }
+            Tail.Last => false
+            Tail.Best => true
+        }
+        let scores = if ids.len() == 1 { lm.scores(&hidden) } else { lm.scores(&hidden.take(last)) }
+        if best {
+            ChunkOut { scores: None, best: Some(tensor.argmaxFlat(&scores)), graph: None }
+        } else {
+            ChunkOut { scores: Some(scores), best: None, graph: None }
+        }
+    }
+
     func read(&mut self, ids: &[uint32], every: bool) -> Result<Vec<float32>> {
         let vocabulary = self.model.lm.dims().vocabulary
         if ids.isEmpty() {
@@ -239,18 +330,15 @@ implement<a> Session<a> {
         var at: uint = 0
         while at < ids.len() {
             let end = (at + prefillStep).min(ids.len())
-            let hidden = self.model.lm.forward(&ids[at..end], &mut self.cache)
+            let tail = if every { Tail.Every } else if end == ids.len() { Tail.Last } else { Tail.Nothing }
+            let got = self.chunk(&ids[at..end], tail)?
             self.ids.extendFromSlice(&ids[at..end])
-            if every {
-                out.extendFromSlice(&self.model.lm.scores(&hidden).toVecBlocking()?[..])
-            } else if end == ids.len() {
-                let logits = if end - at == 1 {
-                    self.model.lm.scores(&hidden)
+            if let Some(scores) = &got.scores {
+                if every {
+                    out.extendFromSlice(&scores.toVecBlocking()?[..])
                 } else {
-                    let last = tensor.on(&self.model.device).fromSlice(&[(end - at - 1) as uint32], &[1])
-                    self.model.lm.scores(&hidden.take(&last))
+                    out = scores.toVecBlocking()?
                 }
-                out = logits.toVecBlocking()?
             }
             at = end
         }
@@ -279,16 +367,11 @@ implement<a> Session<a> {
         var at: uint = 0
         while at < ids.len() {
             let end = (at + prefillStep).min(ids.len())
-            let hidden = self.model.lm.forward(&ids[at..end], &mut self.cache)
+            let tail = if end == ids.len() { Tail.Best } else { Tail.Nothing }
+            let got = self.chunk(&ids[at..end], tail)?
             self.ids.extendFromSlice(&ids[at..end])
-            if end == ids.len() {
-                let logits = if end - at == 1 {
-                    self.model.lm.scores(&hidden)
-                } else {
-                    let last = tensor.on(&self.model.device).fromSlice(&[(end - at - 1) as uint32], &[1])
-                    self.model.lm.scores(&hidden.take(&last))
-                }
-                return Ok(tensor.argmaxFlat(&logits).itemBlocking()?)
+            if let Some(best) = &got.best {
+                return Ok(best.itemBlocking()?)
             }
             at = end
         }
@@ -316,5 +399,17 @@ implement<a> Session<a> {
         }
         self.truncate(same)
         Ok((self.feedBlocking(&ids[same..])?, same))
+    }
+}
+
+implement<a> Drop for Session<a> {
+    /// Hands the KV cache to the model for the next session, unless one is
+    /// already waiting there.
+    func drop(&mut self) {
+        let cache = replace(&mut self.cache, KvCache.empty(&self.model.device))
+        var spare = self.model.spareCache.lock()
+        if spare.isNone() {
+            *spare = Some(cache)
+        }
     }
 }
