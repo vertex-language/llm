@@ -103,11 +103,7 @@ implement arch.CausalLm for Qwen3 {
                 x = nextX
                 normed = nextNormed
             } else {
-                // Bound and dropped by name: `let (_, x) = ...` never drops the
-                // `_` (a compiler bug), and a tensor leaked inside a captured
-                // graph has been seen to corrupt the next one.
-                let (sum, finalNormed) = self.norm.addForward(&h, &mlpOut)
-                drop(sum)
+                let (_, finalNormed) = self.norm.addForward(&h, &mlpOut)
                 return finalNormed.reshape(&[ids.len(), self.config.hidden])
             }
         }
@@ -133,8 +129,7 @@ implement arch.CausalLm for Qwen3 {
                 x = nextX
                 normed = nextNormed
             } else {
-                let (sum, finalNormed) = self.norm.addForward(&h, &mlpOut)
-                drop(sum)
+                let (_, finalNormed) = self.norm.addForward(&h, &mlpOut)
                 return Some((finalNormed.reshape(&[1, self.config.hidden]), ropeCap))
             }
         }
