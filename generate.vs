@@ -183,13 +183,21 @@ implement<a, m> ResponseStream<a, m> {
         if self.maxTokens.isSomeAnd(func(n) { self.usage.outputTokens >= n }) {
             return Ok(Some(StopReason.MaxTokens))
         }
+        var picked: Option<uint32> = None
         if let Some(id) = self.next.take() {
             if self.session.remaining() == 0 {
                 return Ok(Some(StopReason.ContextFull))
             }
-            self.scores = self.session.feedBlocking(&[id])?
+            if self.sampler.isGreedy() {
+                picked = Some(self.session.feedArgmaxBlocking(&[id])?)
+            } else {
+                self.scores = self.session.feedBlocking(&[id])?
+            }
         }
-        let id = self.sampler.pick(&mut self.scores[..], self.session.ids())
+        let id = match picked {
+            Some(tok) => tok
+            None => self.sampler.pick(&mut self.scores[..], self.session.ids())
+        }
         if self.session.model().stopIds.contains(&id) {
             return Ok(Some(StopReason.EndOfTurn))
         }

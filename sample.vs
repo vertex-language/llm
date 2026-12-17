@@ -32,6 +32,11 @@ implement Sampler {
         Sampler { opts, rng: random.Seeded.new(seed) }
     }
 
+    /// True when sampling is pure argmax with no repeat penalty.
+    internal func isGreedy(&self) -> bool {
+        self.opts.temperature <= 0.0 && self.opts.repeatPenalty == 1.0
+    }
+
     /// The next token. `scores` has one for each token in the vocabulary, and
     /// `recent` is the tokens so far.
     public func pick(&mut self, scores: &mut [float32], recent: &[uint32]) -> uint32 {

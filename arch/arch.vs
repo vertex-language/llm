@@ -28,6 +28,13 @@ public trait CausalLm: Send + Sync {
     /// and returns `[ids.len(), hidden]`, normalized and ready for `scores`.
     func forward(&self, ids: &[uint32], cache: &mut KvCache) -> Tensor<float32>
 
+    /// Optional GPU-graph-capturable single-token decode pass reading
+    /// `[tokenId, pos, kvLen, 0]` from `state`. Returns `(hidden [1, hidden], ropeCapacity)`
+    /// or `None` if this model shape does not support indirect graph capture.
+    func forwardDecodeIndirect(&self, _state: &Tensor<uint32>, _cache: &mut KvCache) -> Option<(Tensor<float32>, uint)> {
+        None
+    }
+
     /// The score of every token in the vocabulary, for each row of `hidden`.
     func scores(&self, hidden: &Tensor<float32>) -> Tensor<float32>
 

@@ -84,11 +84,56 @@ implement arch.CausalLm for Qwen3 {
 
     func forward(&self, ids: &[uint32], cache: &mut KvCache) -> Tensor<float32> {
         let turn = self.rope.at(cache.len(), ids.len())
-        var x: Tensor<float32> = self.embed.forward(&tensor.on(&self.device).fromSlice(ids, &[1, ids.len()]))
-        for i in 0..self.layers.len() {
-            x = self.layers[i].forward(&x, &turn, cache, i)
+        var x: Tensor<float32> = if ids.len() == 1 {
+            self.embed.forwardOne(ids[0])
+        } else {
+            self.embed.forward(&tensor.on(&self.device).fromSlice(ids, &[1, ids.len()]))
+        }
+        if self.layers.isEmpty() {
+            return self.norm.forward(&x).reshape(&[ids.len(), self.config.hidden])
+        }
+        var normed = self.layers[0].attnNorm.forward(&x)
+        let nLayers = self.layers.len()
+        for i in 0..nLayers {
+            let attnOut = self.layers[i].attn.forwardCached(&normed, &turn, cache, i)
+            let (h, mlpIn) = self.layers[i].mlpNorm.addForward(&x, &attnOut)
+            let mlpOut = self.layers[i].mlp.forward(&mlpIn)
+            if i + 1 < nLayers {
+                let (nextX, nextNormed) = self.layers[i + 1].attnNorm.addForward(&h, &mlpOut)
+                x = nextX
+                normed = nextNormed
+            } else {
+                let (_, finalNormed) = self.norm.addForward(&h, &mlpOut)
+                return finalNormed.reshape(&[ids.len(), self.config.hidden])
+            }
         }
         self.norm.forward(&x).reshape(&[ids.len(), self.config.hidden])
+    }
+
+    func forwardDecodeIndirect(&self, state: &Tensor<uint32>, cache: &mut KvCache) -> Option<(Tensor<float32>, uint)> {
+        let d = self.config.headDim
+        if self.device.backend() != gpu.Backend.Cuda || self.layers.isEmpty() || d < 64 || d > 256 || d % 64 != 0 {
+            return None
+        }
+        let turn = self.rope.at(cache.len(), 1)
+        let ropeCap = turn.tableCapacity()
+        var x: Tensor<float32> = self.embed.forwardIndirect(state)
+        var normed = self.layers[0].attnNorm.forward(&x)
+        let nLayers = self.layers.len()
+        for i in 0..nLayers {
+            let attnOut = self.layers[i].attn.forwardCachedIndirect(&normed, &turn, state, cache, i)?
+            let (h, mlpIn) = self.layers[i].mlpNorm.addForward(&x, &attnOut)
+            let mlpOut = self.layers[i].mlp.forward(&mlpIn)
+            if i + 1 < nLayers {
+                let (nextX, nextNormed) = self.layers[i + 1].attnNorm.addForward(&h, &mlpOut)
+                x = nextX
+                normed = nextNormed
+            } else {
+                let (_, finalNormed) = self.norm.addForward(&h, &mlpOut)
+                return Some((finalNormed.reshape(&[1, self.config.hidden]), ropeCap))
+            }
+        }
+        None
     }
 
     func scores(&self, hidden: &Tensor<float32>) -> Tensor<float32> {
